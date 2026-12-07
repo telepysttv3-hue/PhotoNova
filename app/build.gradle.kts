@@ -126,6 +126,7 @@ android {
         applicationId = "dev.shtanko.template"
         versionCode = 1
         versionName = "1.0"
+minSdk = 33
         testInstrumentationRunner = "app.template.HiltTestRunner"
     }
 
