@@ -52,36 +52,62 @@ class MainActivity : ComponentActivity() {
     @RequiresApi(Build.VERSION_CODES.TIRAMISU)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent {
-            MaterialTheme {
-                ProPhotoEditorScreen()
-            }
-        }
+        setContent { MaterialTheme { ProPhotoEditorScreen() } }
     }
 }
 
 private const val PRO_COLOR_SHADER = """
     uniform shader inputImage;
     uniform float2 resolution;
-    uniform float exposure;
-    uniform float contrast;
-    uniform float highlights;
-    uniform float shadows;
-    uniform float saturation;
-    uniform float warmth;
-    uniform float tint;
-    uniform float vignette;
+    uniform float exposure, contrast, highlights, shadows, saturation, warmth, tint, vignette;
+    uniform float curve0, curve1, curve2, curve3, curve4;
+    uniform float hslHue[8];
+    uniform float hslSat[8];
+    uniform float hslLum[8];
+
+    float3 rgb2hsv(float3 c) {
+        float4 K = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+        float4 p = mix(float4(c.bg, K.wz), float4(c.gb, K.xy), step(c.b, c.g));
+        float4 q = mix(float4(p.xyw, c.r), float4(c.r, p.yzx), step(p.x, c.r));
+        float d = q.x - min(q.w, q.y);
+        float e = 1.0e-10;
+        return float3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+    }
+
+    float3 hsv2rgb(float3 c) {
+        float4 K = float4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+        float3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+        return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+    }
+
+    float evalCurve(float x) {
+        float t = clamp(x, 0.0, 1.0) * 4.0;
+        if (t < 1.0) return mix(curve0, curve1, t);
+        if (t < 2.0) return mix(curve1, curve2, t - 1.0);
+        if (t < 3.0) return mix(curve2, curve3, t - 2.0);
+        return mix(curve3, curve4, t - 3.0);
+    }
 
     half4 main(float2 coord) {
         half4 pixel = inputImage.eval(coord);
         float3 rgb = pixel.rgb * pow(2.0, exposure);
-        rgb.r += warmth * 0.12;
-        rgb.b -= warmth * 0.12;
-        rgb.g += tint * 0.12;
+        rgb.r += warmth * 0.12; rgb.b -= warmth * 0.12; rgb.g += tint * 0.12;
         float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
         rgb += rgb * shadows * (1.0 - smoothstep(0.0, 0.5, luma)) * 0.5;
         rgb += rgb * highlights * smoothstep(0.5, 1.0, luma) * 0.5;
         rgb = (rgb - 0.5) * contrast + 0.5;
+        rgb = float3(evalCurve(rgb.r), evalCurve(rgb.g), evalCurve(rgb.b));
+
+        float3 hsv = rgb2hsv(clamp(rgb, 0.0, 1.0));
+        float hIdx = hsv.x * 8.0;
+        int i0 = int(floor(hIdx)) % 8;
+        int i1 = (i0 + 1) % 8;
+        float f = fract(hIdx);
+        hsv.x = fract(hsv.x + mix(hslHue[i0], hslHue[i1], f) * 0.12);
+        hsv.y = clamp(hsv.y * (1.0 + mix(hslSat[i0], hslSat[i1], f)), 0.0, 1.0);
+        hsv.z = clamp(hsv.z * (1.0 + mix(hslLum[i0], hslLum[i1], f) * 0.5), 0.0, 1.0);
+        rgb = hsv2rgb(hsv);
+
         rgb = mix(float3(dot(rgb, float3(0.2126, 0.7152, 0.0722))), rgb, saturation);
         if (vignette > 0.0) {
             float dist = length((coord / resolution) - 0.5);
@@ -92,14 +118,12 @@ private const val PRO_COLOR_SHADER = """
 """
 
 data class EditState(
-    val exposure: Float = 0f, val contrast: Float = 1f,
-    val highlights: Float = 0f, val shadows: Float = 0f,
-    val saturation: Float = 1f, val warmth: Float = 0f,
-    val tint: Float = 0f, val vignette: Float = 0f
+    val exposure: Float = 0f, val contrast: Float = 1f, val highlights: Float = 0f, val shadows: Float = 0f,
+    val saturation: Float = 1f, val warmth: Float = 0f, val tint: Float = 0f, val vignette: Float = 0f,
+    val proColor: ProColorState = ProColorState()
 )
 
 data class Preset(val name: String, val state: EditState)
-
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 @Composable
 fun ProPhotoEditorScreen() {
@@ -126,8 +150,7 @@ fun ProPhotoEditorScreen() {
         uri?.let {
             val source = ImageDecoder.createSource(context.contentResolver, it)
             bitmap = ImageDecoder.decodeBitmap(source) { d, _, _ ->
-                d.isMutableRequired = true
-                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                d.isMutableRequired = true; d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             }
             editState = EditState()
         }
@@ -169,13 +192,15 @@ fun ProPhotoEditorScreen() {
             } ?: Text("Нажми Открыть чтобы выбрать фото", color = Color.Gray)
         }
 
-        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), Arrangement.SpaceEvenly) {
+        Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), Arrangement.SpaceBetween) {
             TabItem("Пресеты", selectedTab == 0) { selectedTab = 0 }
             TabItem("Свет", selectedTab == 1) { selectedTab = 1 }
             TabItem("Цвет", selectedTab == 2) { selectedTab = 2 }
+            TabItem("HSL", selectedTab == 3) { selectedTab = 3 }
+            TabItem("Кривые", selectedTab == 4) { selectedTab = 4 }
         }
 
-        Box(Modifier.fillMaxWidth().height(210.dp).background(Color(0xFF181818), RoundedCornerShape(12.dp)).padding(12.dp)) {
+        Box(Modifier.fillMaxWidth().height(215.dp).background(Color(0xFF181818), RoundedCornerShape(12.dp)).padding(12.dp)) {
             when (selectedTab) {
                 0 -> Column {
                     Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, Alignment.CenterVertically) {
@@ -206,6 +231,8 @@ fun ProPhotoEditorScreen() {
                     ProSlider("Насыщенность", editState.saturation, 0f..2f) { editState = editState.copy(saturation = it) }
                     ProSlider("Виньетка", editState.vignette, 0f..1f) { editState = editState.copy(vignette = it) }
                 }
+                3 -> HslMixerPanel(editState.proColor) { editState = editState.copy(proColor = it) }
+                4 -> ToneCurvePanel(editState.proColor) { editState = editState.copy(proColor = it) }
             }
         }
     }
@@ -221,18 +248,22 @@ private fun applyUniforms(shader: RuntimeShader, w: Float, h: Float, s: EditStat
     shader.setFloatUniform("warmth", s.warmth)
     shader.setFloatUniform("tint", s.tint)
     shader.setFloatUniform("vignette", s.vignette)
+    val c = s.proColor.curvePoints
+    shader.setFloatUniform("curve0", c[0]); shader.setFloatUniform("curve1", c[1])
+    shader.setFloatUniform("curve2", c[2]); shader.setFloatUniform("curve3", c[3]); shader.setFloatUniform("curve4", c[4])
+    shader.setFloatUniform("hslHue", s.proColor.channels.map { it.hue }.toFloatArray())
+    shader.setFloatUniform("hslSat", s.proColor.channels.map { it.sat }.toFloatArray())
+    shader.setFloatUniform("hslLum", s.proColor.channels.map { it.lum }.toFloatArray())
 }
 
 @RequiresApi(Build.VERSION_CODES.TIRAMISU)
 private suspend fun saveEditedImage(context: Context, source: Bitmap, state: EditState): Boolean = withContext(Dispatchers.IO) {
     try {
-        val w = source.width
-        val h = source.height
+        val w = source.width; val h = source.height
         val shader = RuntimeShader(PRO_COLOR_SHADER)
         applyUniforms(shader, w.toFloat(), h.toFloat(), state)
         val node = RenderNode("Export").apply {
-            setPosition(0, 0, w, h)
-            setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "inputImage"))
+            setPosition(0, 0, w, h); setRenderEffect(RenderEffect.createRuntimeShaderEffect(shader, "inputImage"))
         }
         node.beginRecording().apply { drawBitmap(source, 0f, 0f, null) }.also { node.endRecording() }
         val reader = ImageReader.newInstance(w, h, android.graphics.PixelFormat.RGBA_8888, 1, USAGE_GPU_COLOR_OUTPUT or USAGE_CPU_READ_OFTEN)
@@ -254,13 +285,13 @@ private suspend fun saveEditedImage(context: Context, source: Bitmap, state: Edi
 }
 
 @Composable
-private fun TabItem(title: String, selected: Boolean, onClick: () -> Unit) {
+fun TabItem(title: String, selected: Boolean, onClick: () -> Unit) {
     Text(title, color = if (selected) Color.White else Color.Gray, fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-        modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { onClick() }.padding(12.dp, 6.dp))
+        fontSize = 13.sp, modifier = Modifier.clip(RoundedCornerShape(8.dp)).clickable { onClick() }.padding(8.dp, 6.dp))
 }
 
 @Composable
-private fun ProSlider(title: String, value: Float, range: ClosedFloatingPointRange<Float>, onValueChange: (Float) -> Unit) {
+fun ProSlider(title: String, value: Float, range: ClosedFloatingPointRange<Float>, onValueChange: (Float) -> Unit) {
     Column(Modifier.padding(vertical = 2.dp)) {
         Row(Modifier.fillMaxWidth(), Arrangement.SpaceBetween) {
             Text(title, color = Color.White, fontSize = 13.sp)
